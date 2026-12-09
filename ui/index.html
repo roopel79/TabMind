@@ -1,0 +1,86 @@
+<!DOCTYPE html>
+<html lang="ko">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>TabMind — Persona & Agent Browser</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <!-- Browser-style Tab Bar -->
+    <header class="tab-bar">
+      <div class="brand">TabMind</div>
+      <div id="tabs-container" class="tabs-container"></div>
+      <button id="new-tab-btn" class="new-tab-btn" title="새 탭">+</button>
+    </header>
+
+    <!-- Main Workspace -->
+    <div class="workspace">
+      <!-- Left: Chat & Tool Execution -->
+      <main class="chat-pane">
+        <div id="messages" class="messages"></div>
+
+        <form id="chat-form" class="composer">
+          <textarea
+            id="prompt-input"
+            rows="2"
+            placeholder="메시지를 입력하세요... (Enter 전송, Shift+Enter 줄바꿈)"
+          ></textarea>
+          <button id="send-btn" type="submit">전송</button>
+          <button id="stop-btn" type="button" class="danger-btn" style="display:none">중단</button>
+        </form>
+      </main>
+
+      <!-- Right: Per-Tab Persona & Remote LLM Settings -->
+      <aside class="settings-pane">
+        <h3>탭 설정</h3>
+
+        <label>
+          <span>탭 이름</span>
+          <input id="cfg-title" type="text" placeholder="예: 코딩 비서" />
+        </label>
+
+        <label>
+          <span>페르소나 (System Prompt)</span>
+          <textarea id="cfg-persona" rows="5" placeholder="이 탭의 역할과 성격을 입력하세요..."></textarea>
+        </label>
+
+        <label>
+          <span>원격 LLM Base URL</span>
+          <input id="cfg-baseurl" type="text" placeholder="https://opencode.ai/zen/go/v1" />
+        </label>
+
+        <div class="row-inline">
+          <label class="grow">
+            <span>Model ID</span>
+            <input id="cfg-model" type="text" placeholder="deepseek-v4.1-flash" />
+          </label>
+          <button id="test-btn" type="button" class="secondary-btn">연결 테스트</button>
+        </div>
+        <div id="test-status" class="test-status"></div>
+
+        <label>
+          <span>API Key</span>
+          <input id="cfg-apikey" type="password" placeholder="API Key 입력" />
+        </label>
+
+        <label>
+          <span>Max Tokens</span>
+          <input id="cfg-maxtokens" type="number" value="4096" />
+        </label>
+
+        <label class="checkbox-row">
+          <input id="cfg-tools" type="checkbox" checked />
+          <span>로컬 PC 제어 툴콜링 활성화 (PowerShell / 파일)</span>
+        </label>
+
+        <button id="clear-chat-btn" type="button" class="danger-btn">이 탭 대화 비우기</button>
+      </aside>
+    </div>
+  </div>
+
+  <script src="tauri-bridge.js"></script>
+  <script src="renderer.js"></script>
+</body>
+</html>
