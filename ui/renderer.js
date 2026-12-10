@@ -93,6 +93,49 @@ function renderTabs() {
   }
 }
 
+function escapeHtml(str) {
+  return String(str)
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function formatMessageHtml(text, role) {
+  let html = escapeHtml(text ?? '');
+
+  // 코드 블록 (```lang\n...\n```) + 복사 버튼
+  html = html.replace(
+    /```[\w-]*\n([\s\S]*?)```/g,
+    '<div class="code-wrap"><button type="button" class="copy-code-btn">복사</button><pre class="md-code"><code>$1</code></pre></div>'
+  );
+  // 인라인 코드 (`...`)
+  html = html.replace(/`([^`\n]+)`/g, '<code class="md-inline-code">$1</code>');
+  // 굵은 글씨 (**...**)
+  html = html.replace(/\*\*([^*\n]+)\*\*/g, '<strong class="md-bold">$1</strong>');
+  // 제목 (#, ##, ###)
+  html = html.replace(/^(#{1,3})\s+(.+)$/gm, '<span class="md-heading">$2</span>');
+
+  if (role === 'console') {
+    html = html.replace(/^(🖥 콘솔 화면 \((?:실행|출력)\))/gm, '<span class="console-badge">$1</span>');
+    html = html.replace(/^(\$ .+)$/gm, '<span class="console-cmd">$1</span>');
+  }
+
+  // 주요 상태 키워드 강조
+  html = html.replace(/\b(ERROR|FAILED|FAIL|성공|완료|실패|오류|경고|WARNING|SUCCESS)\b/g, (m) => {
+    if (m === 'ERROR' || m === 'FAILED' || m === 'FAIL' || m === '실패' || m === '오류') {
+      return `<span class="kw-error">${m}</span>`;
+    }
+    if (m === 'WARNING' || m === '경고') {
+      return `<span class="kw-warn">${m}</span>`;
+    }
+    return `<span class="kw-ok">${m}</span>`;
+  });
+
+  return html;
+}
+
 function renderMessages() {
   const tab = getActiveTab();
   const box = document.getElementById('messages');
@@ -103,7 +146,12 @@ function renderMessages() {
   for (const m of tab.messages) {
     const div = document.createElement('div');
     div.className = `msg ${m.role}`;
-    div.textContent = m.content;
+    let html = '';
+    if (m.reasoning && m.reasoning.trim()) {
+      html += `<details class="cot-box"><summary>💭 추론 과정 (CoT)</summary><div class="cot-body">${formatMessageHtml(m.reasoning, 'assistant')}</div></details>`;
+    }
+    html += formatMessageHtml(m.content, m.role);
+    div.innerHTML = html;
     box.appendChild(div);
   }
   box.scrollTop = box.scrollHeight;
@@ -120,6 +168,10 @@ function renderSettings() {
   document.getElementById('cfg-apikey').value = tab.apiKey;
   document.getElementById('cfg-maxtokens').value = tab.maxTokens;
   document.getElementById('cfg-tools').checked = !!tab.enableTools;
+  const planEl = document.getElementById('cfg-planmode');
+  if (planEl) planEl.checked = !!tab.planMode;
+  const ralphEl = document.getElementById('cfg-ralphloop');
+  if (ralphEl) ralphEl.checked = !!tab.ralphLoop;
   document.getElementById('test-status').textContent = '';
 
   const isBusy = busyTabIds.has(tab.id);
@@ -165,6 +217,8 @@ function bindSettings() {
   bind('cfg-apikey', 'apiKey');
   bind('cfg-maxtokens', 'maxTokens');
   bind('cfg-tools', 'enableTools', true);
+  bind('cfg-planmode', 'planMode', true);
+  bind('cfg-ralphloop', 'ralphLoop', true);
 }
 
 // New Tab
@@ -217,6 +271,7 @@ async function submitChat() {
   persist();
 
   try {
+    const isFirstMessage = tab.messages.filter((m) => m.role === 'user').length === 1;
     const historyForApi = tab.messages.filter((m) => m.role === 'user' || m.role === 'assistant');
     const res = await window.tabmind.sendChat({
       tabId: tab.id,
@@ -227,10 +282,43 @@ async function submitChat() {
         apiKey: tab.apiKey,
         maxTokens: normalizeMaxTokens(tab.maxTokens),
         enableTools: tab.enableTools,
+        planMode: !!tab.planMode,
+        ralphLoop: !!tab.ralphLoop,
+        ralphMaxSteps: Number(tab.ralphMaxSteps ?? defaultConfig.ralphMaxSteps) || 24,
       },
       messages: historyForApi,
     });
-    tab.messages.push({ role: 'assistant', content: res.content || '(빈 응답)' });
+    if (tab._streamingMsg) {
+      if (res.content) tab._streamingMsg.content = res.content;
+      if (res.reasoning) tab._streamingMsg.reasoning = res.reasoning;
+      if (!tab._streamingMsg.content) tab._streamingMsg.content = '(빈 응답)';
+      tab._streamingMsg = null;
+    } else {
+      tab.messages.push({
+        role: 'assistant',
+        content: res.content || '(빈 응답)',
+        reasoning: res.reasoning || '',
+      });
+    }
+
+    // 첫 대화 후 기본 탭 제목이면 자동으로 제목 생성
+    if (isFirstMessage && /^탭\s*\d+$/.test(tab.title.trim())) {
+      window.tabmind.generateTitle({
+        baseUrl: tab.baseUrl,
+        model: tab.model,
+        apiKey: tab.apiKey,
+        prompt: text,
+      }).then((newTitle) => {
+        if (newTitle && newTitle.trim()) {
+          tab.title = newTitle.trim();
+          renderTabs();
+          if (tab.id === state.activeTabId) {
+            document.getElementById('cfg-title').value = tab.title;
+          }
+          persist();
+        }
+      }).catch(() => {});
+    }
   } catch (err) {
     tab.messages.push({ role: 'error', content: `오류: ${err.message}` });
   } finally {
@@ -267,21 +355,50 @@ document.getElementById('prompt-input').addEventListener('keydown', (e) => {
   }
 });
 
-// Tool call live events
+// Tool call & live streaming events
 window.tabmind.onAgentEvent((ev) => {
   const tab = state.tabs.find((t) => t.id === ev.tabId);
   if (!tab) return;
+  if (ev.type === 'token' || ev.type === 'reasoning') {
+    if (!tab._streamingMsg) {
+      tab._streamingMsg = { role: 'assistant', content: '', reasoning: '' };
+      tab.messages.push(tab._streamingMsg);
+    }
+    if (ev.type === 'token') tab._streamingMsg.content += ev.delta || '';
+    else tab._streamingMsg.reasoning += ev.delta || '';
+    if (tab.id === state.activeTabId) renderMessages();
+    return;
+  }
   if (ev.type === 'tool_call') {
-    tab.messages.push({
-      role: 'tool',
-      content: `[Tool Call] ${ev.name}(${JSON.stringify(ev.args)})`,
-    });
+    tab._streamingMsg = null;
+    if (ev.name === 'run_command') {
+      const cmd = ev.args?.command ?? JSON.stringify(ev.args);
+      tab.messages.push({
+        role: 'console',
+        content: `🖥 콘솔 화면 (실행)\n$ ${cmd}`,
+      });
+    } else {
+      tab.messages.push({
+        role: 'tool',
+        content: `[Tool Call] ${ev.name}(${JSON.stringify(ev.args)})`,
+      });
+    }
   } else if (ev.type === 'tool_result') {
-    tab.messages.push({
-      role: 'tool',
-      content: `[Tool Result] ${ev.name}:\n${ev.result}`,
-    });
+    if (ev.name === 'run_command') {
+      tab.messages.push({
+        role: 'console',
+        content: `🖥 콘솔 화면 (출력)\n${ev.result}`,
+      });
+    } else {
+      tab.messages.push({
+        role: 'tool',
+        content: `[Tool Result] ${ev.name}:\n${ev.result}`,
+      });
+    }
+  } else if (ev.type === 'round_end') {
+    tab._streamingMsg = null;
   } else if (ev.type === 'cancelled') {
+    tab._streamingMsg = null;
     tab.messages.push({ role: 'error', content: `⏹ 중단됨 (step ${ev.step})` });
   } else if (ev.type === 'trim') {
     console.warn(`[context] 오래된 메시지 ${ev.dropped}개 트리밍됨`);
@@ -317,4 +434,117 @@ window.tabmind.onAgentEvent((ev) => {
   }
   bindSettings();
   renderAll();
+  loadFileExplorer();
 })();
+
+// Sidebar File Explorer
+let currentExplorerPath = null;
+
+async function loadFileExplorer(dirPath = null) {
+  const pathInput = document.getElementById('files-path-input');
+  const listEl = document.getElementById('files-list');
+  if (!pathInput || !listEl) return;
+
+  try {
+    const res = await window.tabmind.listDir(dirPath);
+    currentExplorerPath = res.path;
+    pathInput.value = res.path;
+    pathInput.title = res.path;
+    listEl.innerHTML = '';
+
+    if (res.parent) {
+      const up = document.createElement('div');
+      up.className = 'file-item is-dir';
+      up.textContent = '⬆ ..';
+      up.addEventListener('click', () => loadFileExplorer(res.parent));
+      listEl.appendChild(up);
+    }
+
+    for (const entry of res.entries || []) {
+      const item = document.createElement('div');
+      item.className = `file-item ${entry.isDir ? 'is-dir' : ''}`;
+      item.textContent = `${entry.isDir ? '📁' : '📄'} ${entry.name}`;
+      item.title = entry.path;
+      item.addEventListener('click', () => {
+        if (entry.isDir) {
+          loadFileExplorer(entry.path);
+        } else {
+          const input = document.getElementById('prompt-input');
+          if (input) {
+            input.value = `${input.value ? input.value + ' ' : ''}${entry.path}`;
+            input.focus();
+          }
+        }
+      });
+      listEl.appendChild(item);
+    }
+  } catch (err) {
+    listEl.innerHTML = `<div class="file-item">오류: ${escapeHtml(err.message || String(err))}</div>`;
+  }
+}
+
+const refreshFilesBtn = document.getElementById('files-refresh-btn');
+if (refreshFilesBtn) {
+  refreshFilesBtn.addEventListener('click', () => loadFileExplorer(currentExplorerPath));
+}
+
+const filesPathInput = document.getElementById('files-path-input');
+if (filesPathInput) {
+  filesPathInput.addEventListener('keydown', async (e) => {
+    if (e.key === 'Enter') {
+      const target = filesPathInput.value.trim();
+      if (!target) return;
+      try {
+        await window.tabmind.setCwd(target);
+      } catch (_) {}
+      loadFileExplorer(target);
+    }
+  });
+}
+
+const setCwdBtn = document.getElementById('files-setcwd-btn');
+if (setCwdBtn) {
+  setCwdBtn.addEventListener('click', async () => {
+    const target = (filesPathInput && filesPathInput.value.trim()) || currentExplorerPath;
+    if (!target) return;
+    try {
+      const updated = await window.tabmind.setCwd(target);
+      setCwdBtn.textContent = '✓';
+      setTimeout(() => { setCwdBtn.textContent = '📌'; }, 1200);
+      loadFileExplorer(updated);
+    } catch (err) {
+      alert(`작업 폴더 변경 실패: ${err}`);
+    }
+  });
+}
+
+// 좌/우 사이드바 접기·펼치기
+const toggleFilesBtn = document.getElementById('toggle-files-btn');
+if (toggleFilesBtn) {
+  toggleFilesBtn.addEventListener('click', () => {
+    document.getElementById('files-pane')?.classList.toggle('collapsed');
+  });
+}
+
+const toggleSettingsBtn = document.getElementById('toggle-settings-btn');
+if (toggleSettingsBtn) {
+  toggleSettingsBtn.addEventListener('click', () => {
+    document.querySelector('.settings-pane')?.classList.toggle('collapsed');
+  });
+}
+
+// 코드 블록 원클릭 복사
+document.getElementById('messages')?.addEventListener('click', async (e) => {
+  const btn = e.target.closest('.copy-code-btn');
+  if (!btn) return;
+  const codeEl = btn.parentElement?.querySelector('code');
+  if (!codeEl) return;
+  try {
+    await navigator.clipboard.writeText(codeEl.textContent || '');
+    btn.textContent = '복사됨 ✓';
+    setTimeout(() => { btn.textContent = '복사'; }, 1200);
+  } catch (_) {
+    btn.textContent = '실패';
+    setTimeout(() => { btn.textContent = '복사'; }, 1200);
+  }
+});

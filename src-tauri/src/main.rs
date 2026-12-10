@@ -117,8 +117,31 @@ fn is_removable(m: &Value) -> bool {
 
 /// 대화가 문자 예산을 넘으면 오래된 메시지부터 버린다.
 /// 시스템 프롬프트와 최근 KEEP_RECENT_MSGS 개는 항상 보존한다.
+/// 오래된 tool 응답 본문만 먼저 축약해 대화 문맥을 최대한 보존한다(tool-result-pruner).
+fn prune_old_tool_results(conversation: &mut [Value]) {
+    let keep_from = conversation.len().saturating_sub(KEEP_RECENT_MSGS);
+    for msg in conversation.iter_mut().take(keep_from) {
+        if msg.get("role").and_then(|r| r.as_str()) != Some("tool") {
+            continue;
+        }
+        let Some(content) = msg.get("content").and_then(|c| c.as_str()) else {
+            continue;
+        };
+        if content.chars().count() > 600 {
+            let head: String = content.chars().take(350).collect();
+            msg["content"] = json!(format!("{}\n... [이전 도구 출력 축약됨]", head));
+        }
+    }
+}
+
 fn trim_context(conversation: &mut Vec<Value>) -> usize {
     let mut total: usize = conversation.iter().map(msg_len).sum();
+    if total <= MAX_CONTEXT_CHARS {
+        return 0;
+    }
+    // 1단계: 오래된 tool 결과 본문부터 축약(tool-result-pruner)
+    prune_old_tool_results(conversation);
+    total = conversation.iter().map(msg_len).sum();
     if total <= MAX_CONTEXT_CHARS {
         return 0;
     }
@@ -377,6 +400,51 @@ fn tools_schema() -> Value {
                     "required": ["dir_path"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "fs_search",
+                "description": "Recursively search for files or text content matching a keyword in a directory (skips .git, target, node_modules).",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "dir_path": { "type": "string", "description": "Root directory to search (default '.')" },
+                        "query": { "type": "string", "description": "Case-insensitive text or filename substring to search for" }
+                    },
+                    "required": ["query"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "str_replace_edit",
+                "description": "Replace an exact target string with a replacement string in a local file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "file_path": { "type": "string", "description": "Path to the file to edit" },
+                        "old_str": { "type": "string", "description": "Exact existing text to replace" },
+                        "new_str": { "type": "string", "description": "Replacement text" }
+                    },
+                    "required": ["file_path", "old_str", "new_str"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "web_fetch",
+                "description": "Fetch a web page or API URL via HTTP GET and return its text content.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "url": { "type": "string", "description": "HTTP/HTTPS URL to fetch" }
+                    },
+                    "required": ["url"]
+                }
+            }
         }
     ])
 }
@@ -387,9 +455,14 @@ async fn execute_tool(name: &str, args: &Value) -> String {
             let cmd = args.get("command").and_then(|v| v.as_str()).unwrap_or("");
             let cmd_owned = cmd.to_string();
             let res = tokio::task::spawn_blocking(move || {
-                Command::new("powershell")
-                    .args(["-NoProfile", "-Command", &cmd_owned])
-                    .output()
+                let mut command = Command::new("powershell");
+                command.args(["-NoProfile", "-Command", &cmd_owned]);
+                #[cfg(windows)]
+                {
+                    use std::os::windows::process::CommandExt;
+                    command.creation_flags(0x08000000); // CREATE_NO_WINDOW
+                }
+                command.output()
             })
             .await;
             match res {
@@ -460,6 +533,102 @@ async fn execute_tool(name: &str, args: &Value) -> String {
                 Err(e) => format!("List error: {}", e),
             }
         }
+        "fs_search" => {
+            let root = args.get("dir_path").and_then(|v| v.as_str()).unwrap_or(".").to_string();
+            let query = args.get("query").and_then(|v| v.as_str()).unwrap_or("").to_lowercase();
+            if query.is_empty() {
+                return "Search error: query is empty".to_string();
+            }
+            let res = tokio::task::spawn_blocking(move || {
+                let mut matches = Vec::new();
+                let mut stack = vec![PathBuf::from(&root)];
+                while let Some(dir) = stack.pop() {
+                    if matches.len() >= 60 {
+                        break;
+                    }
+                    let Ok(entries) = fs::read_dir(&dir) else { continue };
+                    for entry in entries.flatten() {
+                        let path = entry.path();
+                        let name = entry.file_name().to_string_lossy().to_string();
+                        if name == ".git" || name == "target" || name == "node_modules" {
+                            continue;
+                        }
+                        if path.is_dir() {
+                            stack.push(path);
+                        } else {
+                            let path_str = path.to_string_lossy().to_string();
+                            if path_str.to_lowercase().contains(&query) {
+                                matches.push(format!("[FILE] {}", path_str));
+                            }
+                            if let Ok(text) = fs::read_to_string(&path) {
+                                for (idx, line) in text.lines().enumerate() {
+                                    if line.to_lowercase().contains(&query) {
+                                        let snippet: String = line.trim().chars().take(140).collect();
+                                        matches.push(format!("{}:{}: {}", path_str, idx + 1, snippet));
+                                        if matches.len() >= 60 {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                if matches.is_empty() {
+                    "No matches found.".to_string()
+                } else {
+                    matches.join("\n")
+                }
+            })
+            .await;
+            res.unwrap_or_else(|e| format!("Search task error: {}", e))
+        }
+        "str_replace_edit" => {
+            let path = args.get("file_path").and_then(|v| v.as_str()).unwrap_or("");
+            let old_str = args.get("old_str").and_then(|v| v.as_str()).unwrap_or("");
+            let new_str = args.get("new_str").and_then(|v| v.as_str()).unwrap_or("");
+            if old_str.is_empty() {
+                return "Edit error: old_str cannot be empty".to_string();
+            }
+            match fs::read_to_string(path) {
+                Ok(content) => {
+                    if !content.contains(old_str) {
+                        format!("Edit error: target text not found in {}", path)
+                    } else {
+                        let updated = content.replacen(old_str, new_str, 1);
+                        match fs::write(path, &updated) {
+                            Ok(_) => format!("Replaced 1 occurrence in {}", path),
+                            Err(e) => format!("Write error: {}", e),
+                        }
+                    }
+                }
+                Err(e) => format!("Read error: {}", e),
+            }
+        }
+        "web_fetch" => {
+            let url = args.get("url").and_then(|v| v.as_str()).unwrap_or("");
+            if !url.starts_with("http://") && !url.starts_with("https://") {
+                return "Fetch error: URL must start with http:// or https://".to_string();
+            }
+            let client = http_client();
+            match client.get(url).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    match resp.text().await {
+                        Ok(body) => {
+                            let cleaned: String = body
+                                .replace("<script", "\n<script")
+                                .chars()
+                                .take(10000)
+                                .collect();
+                            format!("[HTTP {}]\n{}", status.as_u16(), cleaned)
+                        }
+                        Err(e) => format!("Body read error: {}", e),
+                    }
+                }
+                Err(e) => format!("Fetch error: {}", e),
+            }
+        }
         _ => format!("Unknown tool: {}", name),
     }
 }
@@ -474,6 +643,9 @@ struct AgentConfig {
     api_key: Option<String>,
     max_tokens: Option<u32>,
     enable_tools: Option<bool>,
+    plan_mode: Option<bool>,
+    ralph_loop: Option<bool>,
+    ralph_max_steps: Option<usize>,
 }
 
 #[derive(Deserialize)]
@@ -760,13 +932,34 @@ async fn agent_chat(app: AppHandle, payload: ChatPayload) -> Result<Value, Strin
     let clean_url = payload.config.base_url.trim_end_matches('/').to_string();
     let client = http_client();
     let enable_tools = payload.config.enable_tools.unwrap_or(true);
-    let max_tokens = payload.config.max_tokens.unwrap_or(4096);
+    let plan_mode = payload.config.plan_mode.unwrap_or(false);
+    let ralph_loop = payload.config.ralph_loop.unwrap_or(false);
+    let max_tokens = payload.config.max_tokens.unwrap_or(8192);
+    let max_steps = if ralph_loop {
+        payload.config.ralph_max_steps.unwrap_or(24).clamp(1, 200)
+    } else {
+        MAX_STEPS
+    };
 
     let mut conversation: Vec<Value> = Vec::new();
+    let mut system_parts: Vec<String> = Vec::new();
     if let Some(persona) = &payload.config.persona {
         if !persona.trim().is_empty() {
-            conversation.push(json!({ "role": "system", "content": persona.trim() }));
+            system_parts.push(persona.trim().to_string());
         }
+    }
+    if plan_mode {
+        system_parts.push(
+            "[PLAN MODE] 지금은 계획 모드입니다. 파일을 수정하거나 명령을 실행하지 말고, 필요한 탐색만 수행한 뒤 단계별 실행 계획을 명확히 제시하고 사용자 승인을 기다리세요.".to_string()
+        );
+    }
+    if ralph_loop {
+        system_parts.push(
+            "[AUTONOMOUS LOOP] 자율 반복 모드입니다. 목표가 완전히 달성되고 검증될 때까지 스스로 다음 단계를 이어가며 끝까지 완수하세요.".to_string()
+        );
+    }
+    if !system_parts.is_empty() {
+        conversation.push(json!({ "role": "system", "content": system_parts.join("\n\n") }));
     }
     for m in &payload.messages {
         conversation.push(json!({ "role": m.role, "content": m.content }));
@@ -782,7 +975,7 @@ async fn agent_chat(app: AppHandle, payload: ChatPayload) -> Result<Value, Strin
     // P8: 시작 시점에 이미 예산을 넘었으면 미리 정리한다.
     trim_context(&mut conversation);
 
-    for step in 0..MAX_STEPS {
+    for step in 0..max_steps {
         // P10: 사용자가 중단을 눌렀으면 즉시 빠져나온다.
         if is_cancelled(&tab_id) {
             clear_cancel(&tab_id);
@@ -805,7 +998,7 @@ async fn agent_chat(app: AppHandle, payload: ChatPayload) -> Result<Value, Strin
         emit_ev(
             Some(&app),
             &payload.tab_id,
-            json!({ "type": "step", "step": step + 1, "max": MAX_STEPS }),
+            json!({ "type": "step", "step": step + 1, "max": max_steps }),
         );
 
         // P8: 매 스텝 직전에 예산을 다시 확인한다(도구 출력이 계속 쌓이므로).
@@ -924,6 +1117,97 @@ async fn selftest(url: String, model: String, api_key: Option<String>, out: Path
     if payload["ok"] == json!(true) { 0 } else { 1 }
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TitlePayload {
+    base_url: String,
+    model: String,
+    api_key: Option<String>,
+    prompt: String,
+}
+
+#[tauri::command]
+async fn agent_generate_title(payload: TitlePayload) -> Result<String, String> {
+    let clean_url = payload.base_url.trim_end_matches('/').to_string();
+    let client = http_client();
+    let conv = vec![
+        json!({
+            "role": "system",
+            "content": "사용자의 첫 질문을 보고 한국어로 2~5단어 이내의 짧은 대화 탭 제목만 출력하세요. 따옴표나 부가 설명은 금지합니다."
+        }),
+        json!({ "role": "user", "content": payload.prompt }),
+    ];
+    let body = build_body(&payload.model, &conv, 64, false);
+    let res = post_chat(&client, &clean_url, payload.api_key.as_deref(), "title", &body).await?;
+    let (content, _, _) = read_stream(None, "title", res).await?;
+    let title = content
+        .lines()
+        .next()
+        .unwrap_or("")
+        .trim()
+        .trim_matches('"')
+        .trim_matches('\'')
+        .chars()
+        .take(24)
+        .collect::<String>();
+    Ok(title)
+}
+
+#[tauri::command]
+fn fs_set_cwd(dir_path: String) -> Result<String, String> {
+    let target = PathBuf::from(dir_path.trim());
+    std::env::set_current_dir(&target).map_err(|e| format!("작업 폴더 변경 실패: {}", e))?;
+    let cur = std::env::current_dir().map_err(|e| e.to_string())?;
+    Ok(cur.to_string_lossy().trim_start_matches(r"\\?\").to_string())
+}
+
+#[tauri::command]
+fn fs_list_dir(dir_path: Option<String>) -> Result<Value, String> {
+    let target = match dir_path {
+        Some(p) if !p.trim().is_empty() => PathBuf::from(p.trim()),
+        _ => std::env::current_dir().map_err(|e| e.to_string())?,
+    };
+    let canonical = fs::canonicalize(&target).unwrap_or(target);
+    let clean_path = canonical
+        .to_string_lossy()
+        .trim_start_matches(r"\\?\")
+        .to_string();
+    let mut entries = Vec::new();
+    let rd = fs::read_dir(&canonical).map_err(|e| e.to_string())?;
+    for entry in rd.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == ".git" || name == "target" || name == "node_modules" {
+            continue;
+        }
+        let path = entry.path();
+        let clean_entry_path = path
+            .to_string_lossy()
+            .trim_start_matches(r"\\?\")
+            .to_string();
+        let is_dir = entry.file_type().map(|t| t.is_dir()).unwrap_or(false);
+        entries.push(json!({
+            "name": name,
+            "path": clean_entry_path,
+            "isDir": is_dir,
+        }));
+    }
+    entries.sort_by(|a, b| {
+        let a_dir = a["isDir"].as_bool().unwrap_or(false);
+        let b_dir = b["isDir"].as_bool().unwrap_or(false);
+        b_dir.cmp(&a_dir).then_with(|| {
+            a["name"].as_str().unwrap_or("").to_lowercase().cmp(&b["name"].as_str().unwrap_or("").to_lowercase())
+        })
+    });
+    let parent = canonical
+        .parent()
+        .map(|p| p.to_string_lossy().trim_start_matches(r"\\?\").to_string());
+    Ok(json!({
+        "path": clean_path,
+        "parent": parent,
+        "entries": entries,
+    }))
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--selftest") {
@@ -944,6 +1228,9 @@ fn main() {
             agent_test_endpoint,
             agent_chat,
             agent_cancel,
+            agent_generate_title,
+            fs_list_dir,
+            fs_set_cwd,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

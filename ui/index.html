@@ -10,14 +10,31 @@
   <div class="app-shell">
     <!-- Browser-style Tab Bar -->
     <header class="tab-bar">
+      <button id="toggle-files-btn" class="tab-toggle-btn" title="파일 탐색기 접기/펼치기">📁</button>
       <div class="brand">TabMind</div>
       <div id="tabs-container" class="tabs-container"></div>
       <button id="new-tab-btn" class="new-tab-btn" title="새 탭">+</button>
+      <button id="toggle-settings-btn" class="tab-toggle-btn" title="탭 설정 접기/펼치기">⚙</button>
     </header>
 
     <!-- Main Workspace -->
     <div class="workspace">
-      <!-- Left: Chat & Tool Execution -->
+      <!-- Left: Sidebar File Explorer -->
+      <aside class="files-pane" id="files-pane">
+        <div class="files-header">
+          <span>📁 파일 탐색기</span>
+          <div class="files-actions">
+            <button id="files-setcwd-btn" type="button" class="mini-btn" title="현재 폴더를 작업 폴더로 지정">📌</button>
+            <button id="files-refresh-btn" type="button" class="mini-btn" title="새로고침">↻</button>
+          </div>
+        </div>
+        <div class="files-path-bar">
+          <input id="files-path-input" type="text" placeholder="폴더 경로 입력 후 Enter" />
+        </div>
+        <div id="files-list" class="files-list"></div>
+      </aside>
+
+      <!-- Center: Chat & Tool Execution -->
       <main class="chat-pane">
         <div id="messages" class="messages"></div>
 
@@ -67,12 +84,22 @@
 
         <label>
           <span>Max Tokens</span>
-          <input id="cfg-maxtokens" type="number" value="4096" />
+          <input id="cfg-maxtokens" type="number" value="8192" />
         </label>
 
         <label class="checkbox-row">
           <input id="cfg-tools" type="checkbox" checked />
-          <span>로컬 PC 제어 툴콜링 활성화 (PowerShell / 파일)</span>
+          <span>로컬 PC 제어 툴콜링 활성화 (PowerShell / 파일 / 웹)</span>
+        </label>
+
+        <label class="checkbox-row">
+          <input id="cfg-planmode" type="checkbox" />
+          <span>계획 모드 (Plan Mode — 실행 전 계획 승인)</span>
+        </label>
+
+        <label class="checkbox-row">
+          <input id="cfg-ralphloop" type="checkbox" />
+          <span>자율 반복 루프 (Ralph Loop — 최대 24스텝)</span>
         </label>
 
         <button id="clear-chat-btn" type="button" class="danger-btn">이 탭 대화 비우기</button>
