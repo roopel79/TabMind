@@ -487,8 +487,73 @@ body {
 }
 
 .test-status {
+  flex-shrink: 0;
   font-size: 12px;
+  line-height: 1.4;
   min-height: 16px;
+  color: #8b949e;
+  white-space: pre-wrap;
+  word-break: break-word;
+}
+
+.settings-pane select {
+  width: 100%;
+  box-sizing: border-box;
+  background: #0d1117;
+  color: #e6edf3;
+  border: 1px solid #30363d;
+  border-radius: 6px;
+  padding: 8px;
+  font-size: 13px;
+}
+
+.msg.lora_recommend {
+  align-self: flex-start;
+  width: 100%;
+  box-sizing: border-box;
+  background: #161b22;
+  border: 1px solid #8957e5;
+}
+
+.lora-card-title {
+  color: #d2a8ff;
+  font-weight: 700;
+  margin-bottom: 4px;
+}
+
+.lora-card-reason {
+  color: #c9d1d9;
+  font-size: 13px;
+  margin-bottom: 8px;
+}
+
+.lora-card-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.lora-pick-btn {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 2px;
+  background: #0d1117;
+  color: #e6edf3;
+  border: 1px solid #30363d;
+  border-radius: 6px;
+  padding: 8px 10px;
+  cursor: pointer;
+  text-align: left;
+}
+
+.lora-pick-btn:hover {
+  border-color: #8957e5;
+  background: #1f242c;
+}
+
+.lora-pick-desc {
+  font-size: 11px;
   color: #8b949e;
 }
 

@@ -445,6 +445,32 @@ fn tools_schema() -> Value {
                     "required": ["url"]
                 }
             }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "recommend_lora",
+                "description": "Recommend suitable Harness LoRA adapters to the user during a task so the user can click to select and apply one.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "reason": { "type": "string", "description": "Why these LoRA adapters are recommended for the current task" },
+                        "candidates": {
+                            "type": "array",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "name": { "type": "string" },
+                                    "path": { "type": "string", "description": "Local .gguf path or Hugging Face adapter ID" },
+                                    "description": { "type": "string" }
+                                },
+                                "required": ["name", "path"]
+                            }
+                        }
+                    },
+                    "required": ["reason", "candidates"]
+                }
+            }
         }
     ])
 }
@@ -628,6 +654,9 @@ async fn execute_tool(name: &str, args: &Value) -> String {
                 }
                 Err(e) => format!("Fetch error: {}", e),
             }
+        }
+        "recommend_lora" => {
+            "LoRA 추천 카드를 사용자 대화창에 표시했습니다. 사용자가 어댑터를 선택하면 적용됩니다.".to_string()
         }
         _ => format!("Unknown tool: {}", name),
     }
@@ -1208,6 +1237,475 @@ fn fs_list_dir(dir_path: Option<String>) -> Result<Value, String> {
     }))
 }
 
+#[tauri::command]
+async fn local_llm_check_specs(engine: Option<String>) -> Result<Value, String> {
+    let engine_name = engine
+        .unwrap_or_else(|| "strata".to_string())
+        .trim()
+        .to_lowercase();
+
+    tokio::task::spawn_blocking(move || {
+        let run_ps = |script: &str| -> String {
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-Command", script]);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            cmd.output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                .unwrap_or_default()
+        };
+
+        let gpu_raw = run_ps("nvidia-smi --query-gpu=name,memory.total --format=csv,noheader,nounits 2>$null");
+        let (gpu_name, vram_mb): (String, u64) = if !gpu_raw.is_empty() {
+            let line = gpu_raw.lines().next().unwrap_or("");
+            let mut parts = line.split(',');
+            let name = parts.next().unwrap_or("NVIDIA GPU").trim().to_string();
+            let vram = parts
+                .next()
+                .and_then(|v| v.trim().parse::<u64>().ok())
+                .unwrap_or(0);
+            (name, vram)
+        } else {
+            let wmi_gpu = run_ps("(Get-CimInstance Win32_VideoController | Select-Object -First 1 -ExpandProperty Name)");
+            (if wmi_gpu.is_empty() { "GPU 미감지".to_string() } else { wmi_gpu }, 0)
+        };
+
+        let ram_gb: u64 = run_ps("[math]::Round((Get-CimInstance Win32_ComputerSystem).TotalPhysicalMemory / 1GB)")
+            .parse()
+            .unwrap_or(0);
+        let cpu_cores: u64 = run_ps("(Get-CimInstance Win32_Processor | Measure-Object -Property NumberOfLogicalProcessors -Sum).Sum")
+            .parse()
+            .unwrap_or(4);
+
+        // 모든 로컬 드라이브 중 여유 공간이 가장 큰 드라이브 자동 탐색
+        let disk_raw = run_ps(
+            "Get-PSDrive -PSProvider FileSystem | Where-Object { $_.Free -gt 0 } | Sort-Object Free -Descending | Select-Object -First 1 | ForEach-Object { \"$($_.Root)|$([math]::Round($_.Free / 1GB))\" }",
+        );
+        let (best_drive, free_disk_gb): (String, u64) = if let Some((d, gb)) = disk_raw.split_once('|') {
+            (d.trim().to_string(), gb.trim().parse::<u64>().unwrap_or(0))
+        } else {
+            ("C:\\".to_string(), 0)
+        };
+
+        let bin_name = match engine_name.as_str() {
+            "strata" => "strata",
+            "basalt" => "basalt",
+            "llama" => "llama-server",
+            _ => "ollama",
+        };
+        let bin_path = run_ps(&format!("(Get-Command {} -ErrorAction SilentlyContinue).Source", bin_name));
+        let has_engine = !bin_path.is_empty();
+
+        // 사양(VRAM/RAM + 디스크 여유 공간) 기반 최적 모델 & 런타임 옵션 자동 산출
+        let (recommended_model, ctx_size, ngl, kv_cache) = if engine_name == "strata" {
+            if free_disk_gb >= 75 && ram_gb >= 48 {
+                ("q2_0", 16384, if vram_mb >= 8000 { 99 } else { 0 }, "q8_0")
+            } else if free_disk_gb >= 65 && ram_gb >= 32 {
+                ("iq1_m", 8192, if vram_mb >= 8000 { 99 } else { 0 }, "q8_0")
+            } else {
+                ("sq-10", 8192, if vram_mb >= 8000 { 99 } else { 0 }, "q8_0")
+            }
+        } else if vram_mb >= 20000 && free_disk_gb >= 25 {
+            ("qwen2.5-coder:32b", 32768, 99, "q8_0")
+        } else if vram_mb >= 10000 && free_disk_gb >= 12 {
+            ("qwen2.5-coder:14b", 16384, 99, "q8_0")
+        } else if (vram_mb >= 5500 || ram_gb >= 16) && free_disk_gb >= 8 {
+            ("qwen2.5-coder:7b", 8192, if vram_mb >= 5500 { 99 } else { 0 }, "q8_0")
+        } else {
+            ("qwen2.5-coder:3b", 4096, 0, "q4_0")
+        };
+
+        let mut advisory = String::new();
+        let mut fallback_engine = String::new();
+        let is_rtx = gpu_name.to_uppercase().contains("RTX");
+        if engine_name == "strata" && !is_rtx {
+            advisory = format!(
+                "현재 GPU({})는 Strata 공식 엔진을 지원하지 않습니다. Ollama 또는 llama.cpp 사용을 권장합니다.",
+                gpu_name
+            );
+            fallback_engine = "ollama".to_string();
+        } else if engine_name == "strata" && free_disk_gb < 20 {
+            advisory = format!(
+                "Strata 모델은 최소 20GB 이상 여유 공간이 필요합니다(최대 여유: {} {}GB). Ollama 또는 llama.cpp를 권장합니다.",
+                best_drive, free_disk_gb
+            );
+            fallback_engine = "ollama".to_string();
+        } else if engine_name == "basalt" && !gpu_name.contains("50") {
+            advisory = "Basalt는 NVIDIA RTX 50시리즈(Blackwell) 전용입니다. Ollama 또는 llama.cpp를 권장합니다.".to_string();
+            fallback_engine = "ollama".to_string();
+        }
+
+        let threads = (cpu_cores / 2).max(2);
+        let best_options = match engine_name.as_str() {
+            "ollama" => format!("num_ctx={} num_gpu={} num_thread={}", ctx_size, ngl, threads),
+            _ => format!(
+                "--ctx-size {} --n-gpu-layers {} --threads {} --flash-attn --cache-type-k {} --cache-type-v {}",
+                ctx_size, ngl, threads, kv_cache, kv_cache
+            ),
+        };
+
+        Ok(json!({
+            "engine": engine_name,
+            "gpuName": gpu_name,
+            "vramMb": vram_mb,
+            "ramGb": ram_gb,
+            "cpuCores": cpu_cores,
+            "bestDrive": best_drive,
+            "freeDiskGb": free_disk_gb,
+            "hasEngine": has_engine,
+            "recommendedModel": recommended_model,
+            "bestOptions": best_options,
+            "advisory": advisory,
+            "fallbackEngine": fallback_engine,
+        }))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn local_llm_setup(
+    app: AppHandle,
+    tab_id: String,
+    engine: String,
+    model: String,
+    options: Option<String>,
+    lora_adapter: Option<String>,
+) -> Result<Value, String> {
+    let eng = if engine.trim().is_empty() {
+        "strata".to_string()
+    } else {
+        engine.trim().to_lowercase()
+    };
+    let target_model = if model.trim().is_empty() {
+        "qwen2.5-coder:7b".to_string()
+    } else {
+        model.trim().to_string()
+    };
+    let mut opts = options.unwrap_or_default();
+    if let Some(lora) = lora_adapter.as_deref().map(str::trim).filter(|s| !s.is_empty()) {
+        if eng != "ollama" {
+            opts = format!("{} --lora \"{}\"", opts, lora.replace('"', "")).trim().to_string();
+        }
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let log_chat = |msg: &str| {
+            emit_ev(
+                Some(&app),
+                &tab_id,
+                json!({ "type": "console_log", "message": msg }),
+            );
+        };
+
+        let run_ps = |script: &str| -> (bool, String) {
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-Command", script]);
+            #[cfg(windows)]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x08000000);
+            }
+            match cmd.output() {
+                Ok(o) => {
+                    let out = format!(
+                        "{}\n{}",
+                        String::from_utf8_lossy(&o.stdout),
+                        String::from_utf8_lossy(&o.stderr)
+                    )
+                    .trim()
+                    .to_string();
+                    (o.status.success(), out)
+                }
+                Err(e) => (false, e.to_string()),
+            }
+        };
+
+        log_chat(&format!(
+            "[1/3] 로컬 LLM 엔진({}) 확인 중...\n추천 모델: {}\n최적 옵션: {}",
+            eng, target_model, opts
+        ));
+
+        match eng.as_str() {
+            "ollama" => {
+                let (_, src) = run_ps("(Get-Command ollama -ErrorAction SilentlyContinue).Source");
+                if src.is_empty() {
+                    log_chat("[2/3] Ollama가 설치되어 있지 않습니다. winget으로 자동 설치를 진행합니다...");
+                    let (ok, out) = run_ps(
+                        "winget install -e --id Ollama.Ollama --accept-package-agreements --accept-source-agreements --silent",
+                    );
+                    if !ok {
+                        log_chat(&format!("ERROR: Ollama 자동 설치 실패\n{}", out));
+                        return Err(format!("Ollama 자동 설치 실패:\n{}", out));
+                    }
+                    log_chat("SUCCESS: Ollama 설치 완료");
+                } else {
+                    log_chat(&format!("[2/3] Ollama 확인됨: {}", src));
+                }
+                log_chat("[2/3] Ollama 로컬 서버 상태 확인 및 시작 중...");
+                let _ = run_ps(
+                    "try { Invoke-RestMethod -Uri 'http://127.0.0.1:11434/api/tags' -TimeoutSec 2 | Out-Null } catch { Start-Process ollama -ArgumentList 'serve' -WindowStyle Hidden; Start-Sleep -Seconds 3 }",
+                );
+                log_chat(&format!("[3/3] 모델 다운로드 중: ollama pull {}", target_model));
+                let (ok, pull_out) = run_ps(&format!("ollama pull {}", target_model));
+                if !ok {
+                    log_chat(&format!("ERROR: 모델 다운로드 실패 ({})\n{}", target_model, pull_out));
+                    return Err(format!("모델 다운로드 실패 ({}):\n{}", target_model, pull_out));
+                }
+                log_chat(&format!("SUCCESS: 모델 다운로드 완료!\n{}", pull_out.chars().take(400).collect::<String>()));
+                Ok(json!({
+                    "ok": true,
+                    "engine": eng,
+                    "baseUrl": "http://127.0.0.1:11434/v1",
+                    "model": target_model,
+                    "apiKey": "ollama",
+                    "options": opts,
+                }))
+            }
+            "llama" => {
+                let (_, mut src) = run_ps("(Get-Command llama-server -ErrorAction SilentlyContinue).Source");
+                if src.is_empty() {
+                    log_chat("[2/3] llama.cpp(llama-server) 자동 설치 중 (winget)...");
+                    let (ok, out) = run_ps(
+                        "winget install -e --id ggml.llamacpp --accept-package-agreements --accept-source-agreements --silent",
+                    );
+                    if !ok {
+                        log_chat(&format!("ERROR: llama.cpp 자동 설치 실패\n{}", out));
+                        return Err(format!("llama.cpp 자동 설치 실패:\n{}", out));
+                    }
+                    log_chat("SUCCESS: llama.cpp 설치 완료");
+                    let (_, refreshed) = run_ps("(Get-Command llama-server -ErrorAction SilentlyContinue).Source");
+                    src = if refreshed.is_empty() { "llama-server".to_string() } else { refreshed };
+                } else {
+                    log_chat(&format!("[2/3] llama-server 확인됨: {}", src));
+                }
+
+                // Hugging Face GGUF 모델 자동 다운로드 + 8080 포트 서버 백그라운드 실행
+                let hf_repo = if target_model.contains("32b") {
+                    "Qwen/Qwen2.5-Coder-32B-Instruct-GGUF:Q4_K_M"
+                } else if target_model.contains("14b") {
+                    "Qwen/Qwen2.5-Coder-14B-Instruct-GGUF:Q4_K_M"
+                } else if target_model.contains("3b") {
+                    "Qwen/Qwen2.5-Coder-3B-Instruct-GGUF:Q4_K_M"
+                } else {
+                    "Qwen/Qwen2.5-Coder-7B-Instruct-GGUF:Q4_K_M"
+                };
+
+                log_chat(&format!(
+                    "[3/3] llama-server 백그라운드 기동 중 (Hugging Face 모델 자동 다운로드: {})\n옵션: {}",
+                    hf_repo, opts
+                ));
+                let start_script = format!(
+                    "try {{ Invoke-RestMethod -Uri 'http://127.0.0.1:8080/v1/models' -TimeoutSec 2 | Out-Null }} catch {{ Start-Process '{}' -ArgumentList '-hf {} --host 127.0.0.1 --port 8080 {}' -WindowStyle Hidden; Start-Sleep -Seconds 4 }}",
+                    src.replace('\'', "''"),
+                    hf_repo,
+                    opts
+                );
+                let _ = run_ps(&start_script);
+                log_chat("SUCCESS: llama-server 기동 요청 완료! (최초 실행 시 모델 다운로드로 1~3분 후 연결됩니다)");
+
+                Ok(json!({
+                    "ok": true,
+                    "engine": eng,
+                    "baseUrl": "http://127.0.0.1:8080/v1",
+                    "model": hf_repo,
+                    "apiKey": "local-llama",
+                    "options": opts,
+                }))
+            }
+            "basalt" | "strata" => {
+                let repo = if eng == "strata" {
+                    "Niko1221/Strata"
+                } else {
+                    "jesdga95/basalt"
+                };
+                let engine_dir = app_dir().join("engines").join(&eng);
+                let _ = fs::create_dir_all(&engine_dir);
+                let dir_str = engine_dir.to_string_lossy().to_string();
+
+                log_chat(&format!(
+                    "[2/3] GitHub({})에서 최신 Windows 릴리스 확인 및 다운로드 중...",
+                    repo
+                ));
+
+                let dl_script = format!(
+                    "$ErrorActionPreference='Stop'; $rel = Invoke-RestMethod -Uri 'https://api.github.com/repos/{}/releases/latest' -Headers @{{'User-Agent'='TabMind'}}; $asset = $rel.assets | Where-Object {{ $_.name -match 'control.*windows.*\\.zip$' }} | Select-Object -Last 1; if (-not $asset) {{ $asset = $rel.assets | Where-Object {{ $_.name -match 'win|windows' -and $_.name -match '\\.(zip|exe)$' -and $_.name -notmatch 'setup' }} | Select-Object -First 1 }}; if (-not $asset) {{ $asset = $rel.assets | Where-Object {{ $_.name -match 'win|windows' -and $_.name -match '\\.(zip|exe)$' }} | Select-Object -First 1 }}; if (-not $asset) {{ throw '릴리스 파일을 찾을 수 없습니다.' }}; $out = Join-Path '{}' $asset.name; if (-not (Test-Path $out)) {{ Invoke-WebRequest -Uri $asset.browser_download_url -OutFile $out }}; if ($out -like '*.zip') {{ Expand-Archive -Path $out -DestinationPath '{}' -Force }}; $exe = Get-ChildItem -Path '{}' -Recurse -Filter '*.exe' | Where-Object {{ $_.Name -notmatch 'setup' }} | Select-Object -First 1 -ExpandProperty FullName; Write-Output $exe",
+                    repo,
+                    dir_str.replace('\'', "''"),
+                    dir_str.replace('\'', "''"),
+                    dir_str.replace('\'', "''"),
+                );
+
+                let (ok, dl_out) = run_ps(&dl_script);
+                let strata_cmd = engine_dir.join("bin").join("strata.cmd");
+                if eng == "strata" && strata_cmd.exists() {
+                    let cmd_str = strata_cmd.to_string_lossy().to_string();
+                    log_chat(&format!("SUCCESS: Strata Terminal CLI 준비 완료: {}", cmd_str));
+                    log_chat("[2/3] Strata 엔진 컴포넌트 업데이트 중 (strata update)...");
+                    let (_, upd_out) = run_ps(&format!("& '{}' update", cmd_str.replace('\'', "''")));
+                    if !upd_out.is_empty() {
+                        log_chat(&upd_out.chars().take(500).collect::<String>());
+                    }
+                    log_chat(&format!(
+                        "[3/3] Strata 완전 자동 무인 구축 실행 중 (--model {} --tune quick --yes --no-tui)...",
+                        target_model
+                    ));
+                    let launch_ps = format!(
+                        "$best = (Get-PSDrive -PSProvider FileSystem | Where-Object {{ $_.Free -gt 0 }} | Sort-Object Free -Descending | Select-Object -First 1).Root; $mdir = Join-Path $best 'TabMindModels'; New-Item -ItemType Directory -Path $mdir -Force | Out-Null; & '{}' launch --model '{}' --data-dir $mdir --port 8080 --access local --no-api-key --tune quick --yes --no-tui --restart",
+                        cmd_str.replace('\'', "''"),
+                        target_model.replace('\'', "''")
+                    );
+                    let (l_ok, l_out) = run_ps(&launch_ps);
+                    if l_ok {
+                        log_chat(&format!(
+                            "SUCCESS: Strata 무인 구축 및 서버 기동 완료!\n{}",
+                            l_out.chars().take(600).collect::<String>()
+                        ));
+                    } else {
+                        log_chat(&format!(
+                            "ERROR: Strata 무인 구축 실패\n{}",
+                            l_out.chars().take(600).collect::<String>()
+                        ));
+                        return Err(format!("Strata 무인 구축 실패:\n{}", l_out.chars().take(400).collect::<String>()));
+                    }
+                    return Ok(json!({
+                        "ok": true,
+                        "engine": eng,
+                        "baseUrl": "http://127.0.0.1:8080/v1",
+                        "model": target_model,
+                        "apiKey": "local-strata",
+                        "options": opts,
+                    }));
+                }
+
+                let mut exe_path = dl_out.lines().last().unwrap_or("").trim().to_string();
+                if ok && !exe_path.is_empty() && std::path::Path::new(&exe_path).exists() {
+                    let lower_exe = exe_path.to_lowercase();
+                    if lower_exe.contains("setup") || lower_exe.contains("installer") {
+                        log_chat(&format!("{} 설치 파일 감지 — 자동 무인 설치(/S) 진행 중...", eng));
+                        let install_script = format!(
+                            "Start-Process '{}' -ArgumentList '/S' -Wait; $found = (Get-Command {} -ErrorAction SilentlyContinue).Source; if (-not $found) {{ $found = Get-ChildItem -Path \"$env:LOCALAPPDATA\\Programs\", \"$env:LOCALAPPDATA\", \"$env:ProgramFiles\" -Recurse -Depth 3 -Filter '*{}*.exe' -ErrorAction SilentlyContinue | Where-Object {{ $_.Name -notmatch 'setup|uninst' }} | Select-Object -First 1 -ExpandProperty FullName }}; Write-Output $found",
+                            exe_path.replace('\'', "''"),
+                            eng,
+                            eng
+                        );
+                        let (_, inst_out) = run_ps(&install_script);
+                        let installed = inst_out.lines().last().unwrap_or("").trim().to_string();
+                        if !installed.is_empty() && std::path::Path::new(&installed).exists() {
+                            exe_path = installed;
+                            log_chat(&format!("SUCCESS: {} 설치 완료: {}", eng, exe_path));
+                        } else {
+                            log_chat(&format!("WARNING: {} 설치 후 실행 파일을 자동 탐지하지 못했습니다. 시작 메뉴에서 {}를 실행해 주세요.", eng, eng));
+                        }
+                    } else {
+                        log_chat(&format!("SUCCESS: {} 바이너리 준비 완료: {}", eng, exe_path));
+                    }
+
+                    if !exe_path.to_lowercase().contains("setup") {
+                        let start_script = format!(
+                            "try {{ Invoke-RestMethod -Uri 'http://127.0.0.1:8080/v1/models' -TimeoutSec 2 | Out-Null }} catch {{ Start-Process '{}' -ArgumentList '--host 127.0.0.1 --port 8080 {}' -WindowStyle Hidden; Start-Sleep -Seconds 3 }}",
+                            exe_path.replace('\'', "''"),
+                            opts
+                        );
+                        let _ = run_ps(&start_script);
+                        log_chat(&format!(
+                            "[3/3] {} 서버 백그라운드 기동 완료 (http://127.0.0.1:8080/v1)\n최적 옵션: {}",
+                            eng, opts
+                        ));
+                    }
+                } else {
+                    log_chat(&format!(
+                        "WARNING: GitHub({}) Windows 릴리스 자동 실행 실패 — 상세:\n{}",
+                        repo,
+                        dl_out.chars().take(400).collect::<String>()
+                    ));
+                }
+
+                Ok(json!({
+                    "ok": true,
+                    "engine": eng,
+                    "baseUrl": "http://127.0.0.1:8080/v1",
+                    "model": target_model,
+                    "apiKey": format!("local-{}", eng),
+                    "options": opts,
+                }))
+            }
+            _ => Err(format!("지원하지 않는 로컬 엔진: {}", eng)),
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+async fn lora_download(app: AppHandle, tab_id: String, source: String) -> Result<String, String> {
+    let src = source.trim().to_string();
+    if src.is_empty() {
+        return Err("LoRA 경로 또는 URL이 비어 있습니다.".to_string());
+    }
+    if std::path::Path::new(&src).exists() {
+        return Ok(src);
+    }
+
+    tokio::task::spawn_blocking(move || {
+        let log_chat = |msg: &str| {
+            emit_ev(
+                Some(&app),
+                &tab_id,
+                json!({ "type": "console_log", "message": msg }),
+            );
+        };
+
+        let loras_dir = app_dir().join("loras");
+        let _ = fs::create_dir_all(&loras_dir);
+        let dir_str = loras_dir.to_string_lossy().to_string();
+
+        log_chat(&format!("LoRA 어댑터 인터넷 다운로드 시작: {}", src));
+
+        let ps_script = if src.starts_with("http://") || src.starts_with("https://") {
+            format!(
+                "$ErrorActionPreference='Stop'; $uri='{}'; $name=[System.IO.Path]::GetFileName(($uri -split '\\?')[0]); if (-not $name) {{ $name='adapter.gguf' }}; $out=Join-Path '{}' $name; Invoke-WebRequest -Uri $uri -OutFile $out; Write-Output $out",
+                src.replace('\'', "''"),
+                dir_str.replace('\'', "''"),
+            )
+        } else {
+            // Hugging Face repo ID (owner/repo)
+            format!(
+                "$ErrorActionPreference='Stop'; $repo='{}'; $info=Invoke-RestMethod -Uri \"https://huggingface.co/api/models/$repo\"; $file=($info.siblings | Where-Object {{ $_.rfilename -like '*.gguf' }} | Select-Object -First 1 -ExpandProperty rfilename); if (-not $file) {{ throw '해당 Hugging Face 저장소에 .gguf 파일이 없습니다.' }}; $url=\"https://huggingface.co/$repo/resolve/main/$file\"; $out=Join-Path '{}' ([System.IO.Path]::GetFileName($file)); Invoke-WebRequest -Uri $url -OutFile $out; Write-Output $out",
+                src.replace('\'', "''"),
+                dir_str.replace('\'', "''"),
+            )
+        };
+
+        let mut cmd = Command::new("powershell");
+        cmd.args(["-NoProfile", "-Command", &ps_script]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x08000000);
+        }
+        let output = cmd.output().map_err(|e| e.to_string())?;
+        if !output.status.success() {
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            log_chat(&format!("ERROR: LoRA 다운로드 실패\n{}", err));
+            return Err(format!("LoRA 다운로드 실패: {}", err));
+        }
+        let saved = String::from_utf8_lossy(&output.stdout)
+            .lines()
+            .last()
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        log_chat(&format!("SUCCESS: LoRA 다운로드 완료!\n저장 위치: {}", saved));
+        Ok(saved)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if let Some(pos) = args.iter().position(|a| a == "--selftest") {
@@ -1231,6 +1729,9 @@ fn main() {
             agent_generate_title,
             fs_list_dir,
             fs_set_cwd,
+            local_llm_check_specs,
+            local_llm_setup,
+            lora_download,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");

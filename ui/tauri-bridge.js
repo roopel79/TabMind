@@ -5,6 +5,11 @@ window.tabmind = {
   generateTitle: (payload) => window.__TAURI__.core.invoke('agent_generate_title', { payload }),
   listDir: (dirPath) => window.__TAURI__.core.invoke('fs_list_dir', { dirPath }),
   setCwd: (dirPath) => window.__TAURI__.core.invoke('fs_set_cwd', { dirPath }),
+  checkLocalSpecs: (engine) => window.__TAURI__.core.invoke('local_llm_check_specs', { engine }),
+  setupLocalLlm: (tabId, engine, model, options, loraAdapter) =>
+    window.__TAURI__.core.invoke('local_llm_setup', { tabId, engine, model, options, loraAdapter }),
+  downloadLora: (tabId, source) =>
+    window.__TAURI__.core.invoke('lora_download', { tabId, source }),
   loadConfig: () => window.__TAURI__.core.invoke('config_load'),
   loadState: () => window.__TAURI__.core.invoke('state_load'),
   saveState: (state) => window.__TAURI__.core.invoke('state_save', { state }),

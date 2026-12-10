@@ -1,7 +1,7 @@
 
 // maxTokens는 <input type="number">의 .value가 항상 string이므로
 // Rust(Option<u32>)로 보내기 전에 반드시 정수로 정규화한다.
-const DEFAULT_MAX_TOKENS = 4096;
+const DEFAULT_MAX_TOKENS = 32768;
 const MAX_TOKENS_CAP = 200000;
 
 function normalizeMaxTokens(v) {
@@ -29,7 +29,7 @@ let defaultConfig = {
   baseUrl: 'https://opencode.ai/zen/go/v1',
   model: 'deepseek-v4.1-flash',
   apiKey: 'oc_sk_49c016ed4a89_BSa48CA3n-XqS_Otu4SE3VCmM3eOisNH',
-  maxTokens: 4096,
+  maxTokens: 32768,
   enableTools: true,
 };
 
@@ -146,6 +146,21 @@ function renderMessages() {
   for (const m of tab.messages) {
     const div = document.createElement('div');
     div.className = `msg ${m.role}`;
+    if (m.role === 'lora_recommend' && Array.isArray(m.candidates)) {
+      const reasonHtml = escapeHtml(m.reason || '현재 작업에 적합한 LoRA 어댑터 추천:');
+      const buttonsHtml = m.candidates
+        .map(
+          (c) =>
+            `<button type="button" class="lora-pick-btn" data-lora-path="${escapeHtml(c.path)}" data-lora-name="${escapeHtml(c.name)}">` +
+            `<strong>${escapeHtml(c.name)}</strong>` +
+            `<span class="lora-pick-desc">${escapeHtml(c.description || c.path)}</span>` +
+            `</button>`
+        )
+        .join('');
+      div.innerHTML = `<div class="lora-card-title">🧩 Harness LoRA 추천</div><div class="lora-card-reason">${reasonHtml}</div><div class="lora-card-list">${buttonsHtml}</div>`;
+      box.appendChild(div);
+      continue;
+    }
     let html = '';
     if (m.reasoning && m.reasoning.trim()) {
       html += `<details class="cot-box"><summary>💭 추론 과정 (CoT)</summary><div class="cot-body">${formatMessageHtml(m.reasoning, 'assistant')}</div></details>`;
@@ -172,6 +187,8 @@ function renderSettings() {
   if (planEl) planEl.checked = !!tab.planMode;
   const ralphEl = document.getElementById('cfg-ralphloop');
   if (ralphEl) ralphEl.checked = !!tab.ralphLoop;
+  const loraEl = document.getElementById('cfg-lora-adapter');
+  if (loraEl) loraEl.value = tab.loraAdapter || '';
   document.getElementById('test-status').textContent = '';
 
   const isBusy = busyTabIds.has(tab.id);
@@ -219,6 +236,7 @@ function bindSettings() {
   bind('cfg-tools', 'enableTools', true);
   bind('cfg-planmode', 'planMode', true);
   bind('cfg-ralphloop', 'ralphLoop', true);
+  bind('cfg-lora-adapter', 'loraAdapter');
 }
 
 // New Tab
@@ -320,7 +338,7 @@ async function submitChat() {
       }).catch(() => {});
     }
   } catch (err) {
-    tab.messages.push({ role: 'error', content: `오류: ${err.message}` });
+    tab.messages.push({ role: 'error', content: `오류: ${err?.message || err}` });
   } finally {
     busyTabIds.delete(tab.id);
     renderAll();
@@ -371,7 +389,14 @@ window.tabmind.onAgentEvent((ev) => {
   }
   if (ev.type === 'tool_call') {
     tab._streamingMsg = null;
-    if (ev.name === 'run_command') {
+    if (ev.name === 'recommend_lora' && ev.args && Array.isArray(ev.args.candidates)) {
+      tab.messages.push({
+        role: 'lora_recommend',
+        reason: ev.args.reason || '',
+        candidates: ev.args.candidates,
+        content: '',
+      });
+    } else if (ev.name === 'run_command') {
       const cmd = ev.args?.command ?? JSON.stringify(ev.args);
       tab.messages.push({
         role: 'console',
@@ -395,6 +420,11 @@ window.tabmind.onAgentEvent((ev) => {
         content: `[Tool Result] ${ev.name}:\n${ev.result}`,
       });
     }
+  } else if (ev.type === 'console_log') {
+    tab.messages.push({
+      role: 'console',
+      content: `🖥 콘솔 화면 (로컬 LLM 구축)\n${ev.message}`,
+    });
   } else if (ev.type === 'round_end') {
     tab._streamingMsg = null;
   } else if (ev.type === 'cancelled') {
@@ -533,8 +563,38 @@ if (toggleSettingsBtn) {
   });
 }
 
-// 코드 블록 원클릭 복사
+// 코드 블록 원클릭 복사 & 추천 LoRA 선택 적용
 document.getElementById('messages')?.addEventListener('click', async (e) => {
+  const loraBtn = e.target.closest('.lora-pick-btn');
+  if (loraBtn) {
+    const tab = getActiveTab();
+    if (!tab) return;
+    const rawPath = loraBtn.getAttribute('data-lora-path') || '';
+    const loraName = loraBtn.getAttribute('data-lora-name') || rawPath;
+    loraBtn.disabled = true;
+    try {
+      const localPath = await window.tabmind.downloadLora(tab.id, rawPath);
+      tab.loraAdapter = localPath;
+      const loraInput = document.getElementById('cfg-lora-adapter');
+      if (loraInput) loraInput.value = localPath;
+      tab.messages.push({
+        role: 'console',
+        content: `🖥 콘솔 화면 (Harness LoRA 적용)\nSUCCESS: '${loraName}' 어댑터가 현재 탭에 적용되었습니다.\n경로: ${localPath}`,
+      });
+      renderMessages();
+      persist();
+    } catch (err) {
+      tab.messages.push({
+        role: 'error',
+        content: `LoRA 다운로드/적용 실패: ${err?.message || err}`,
+      });
+      renderMessages();
+      persist();
+    } finally {
+      loraBtn.disabled = false;
+    }
+    return;
+  }
   const btn = e.target.closest('.copy-code-btn');
   if (!btn) return;
   const codeEl = btn.parentElement?.querySelector('code');
@@ -548,3 +608,160 @@ document.getElementById('messages')?.addEventListener('click', async (e) => {
     setTimeout(() => { btn.textContent = '복사'; }, 1200);
   }
 });
+
+// 로컬 LLM 자동 구축 (사양 체크 -> Ollama 설치/실행 -> 모델 다운로드 -> 탭 자동 적용)
+const setupLocalLlmBtn = document.getElementById('setup-local-llm-btn');
+if (setupLocalLlmBtn) {
+  setupLocalLlmBtn.addEventListener('click', async () => {
+    const tab = getActiveTab();
+    const statusEl = document.getElementById('local-llm-status');
+    if (!tab || !statusEl) return;
+
+    setupLocalLlmBtn.disabled = true;
+    statusEl.style.color = '#8b949e';
+    statusEl.textContent = '기기 사양(GPU/VRAM/RAM) 확인 중...';
+
+    try {
+      const engineEl = document.getElementById('cfg-local-engine');
+      let engine = (engineEl && engineEl.value) || 'strata';
+      let specs = await window.tabmind.checkLocalSpecs(engine);
+
+      if (specs.fallbackEngine) {
+        const switchToFallback = confirm(
+          `⚠ ${specs.advisory}\n\n대신 호환되는 '${specs.fallbackEngine.toUpperCase()}' 엔진으로 자동 전환하여 사양을 다시 확인하고 구축할까요?`
+        );
+        if (switchToFallback) {
+          engine = specs.fallbackEngine;
+          if (engineEl) engineEl.value = engine;
+          specs = await window.tabmind.checkLocalSpecs(engine);
+        }
+      }
+      const vramText = specs.vramMb > 0 ? `${Math.round(specs.vramMb / 1024)}GB VRAM` : 'VRAM 미감지';
+      const engineState = specs.hasEngine ? '설치됨' : '미설치 (자동 설치)';
+      const summaryLines = [
+        `엔진: ${specs.engine.toUpperCase()} (${engineState})`,
+        `GPU: ${specs.gpuName} (${vramText}) | RAM: ${specs.ramGb}GB | CPU: ${specs.cpuCores}스레드`,
+        `최적 디스크: ${specs.bestDrive || 'C:\\'} (여유 ${specs.freeDiskGb ?? 0}GB)`,
+        `추천 모델: ${specs.recommendedModel}`,
+        `자동 최적 옵션: ${specs.bestOptions}`,
+      ];
+      if (specs.advisory) summaryLines.push(`⚠ ${specs.advisory}`);
+      const summary = summaryLines.join('\n');
+      statusEl.textContent = summary;
+      tab.messages.push({
+        role: 'console',
+        content: `🖥 콘솔 화면 (사양 체크)\n${summary}`,
+      });
+      renderMessages();
+      persist();
+
+      const ok = confirm(
+        `${summary}\n\n이 사양과 최적 옵션으로 로컬 LLM(${specs.engine})을 구축하고 현재 탭의 Base URL과 Model ID에 자동 적용할까요?`
+      );
+      if (!ok) {
+        statusEl.textContent = '로컬 LLM 구축이 취소되었습니다.';
+        return;
+      }
+
+      statusEl.style.color = '#79c0ff';
+      statusEl.textContent = `${specs.engine} 구축 및 모델(${specs.recommendedModel}) 다운로드 중... 잠시만 기다려주세요.`;
+
+      const startedAt = Date.now();
+      const progressMsg = {
+        role: 'console',
+        content: `🖥 콘솔 화면 (다운로드 진행 상태)\n⏳ ${specs.engine} 다운로드 및 구축 진행 중... (경과: 0초)`,
+      };
+      tab.messages.push(progressMsg);
+      renderMessages();
+
+      const progressTimer = setInterval(() => {
+        const sec = Math.floor((Date.now() - startedAt) / 1000);
+        progressMsg.content = `🖥 콘솔 화면 (다운로드 진행 상태)\n⏳ ${specs.engine} 다운로드 및 구축 진행 중... (경과: ${sec}초)`;
+        if (tab.id === state.activeTabId) renderMessages();
+      }, 5000);
+
+      let res;
+      try {
+        const loraAdapter = (document.getElementById('cfg-lora-adapter')?.value || '').trim();
+        res = await window.tabmind.setupLocalLlm(
+          tab.id,
+          specs.engine,
+          specs.recommendedModel,
+          specs.bestOptions,
+          loraAdapter || null
+        );
+        const totalSec = Math.floor((Date.now() - startedAt) / 1000);
+        progressMsg.content = `🖥 콘솔 화면 (다운로드 진행 상태)\nSUCCESS: ${specs.engine} 다운로드 및 구축 완료! (총 소요: ${totalSec}초)`;
+      } finally {
+        clearInterval(progressTimer);
+      }
+
+      tab.baseUrl = res.baseUrl;
+      tab.model = res.model;
+      tab.apiKey = res.apiKey || `local-${specs.engine}`;
+      renderSettings();
+      persist();
+
+      statusEl.style.color = '#3fb950';
+      statusEl.textContent = `구축 완료! [${res.engine}] ${res.baseUrl} / ${res.model}\n옵션: ${res.options}`;
+    } catch (err) {
+      statusEl.style.color = '#f85149';
+      statusEl.textContent = `구축 실패: ${err}`;
+    } finally {
+      setupLocalLlmBtn.disabled = false;
+    }
+  });
+}
+
+// 로컬 LLM 구축 완료 여부 체크 및 원격 -> 로컬 설정 전환
+const switchLocalLlmBtn = document.getElementById('switch-local-llm-btn');
+if (switchLocalLlmBtn) {
+  switchLocalLlmBtn.addEventListener('click', async () => {
+    const tab = getActiveTab();
+    const statusEl = document.getElementById('local-llm-status');
+    if (!tab || !statusEl) return;
+
+    const engineEl = document.getElementById('cfg-local-engine');
+    const engine = (engineEl && engineEl.value) || 'strata';
+    const localUrl = engine === 'ollama' ? 'http://127.0.0.1:11434/v1' : 'http://127.0.0.1:8080/v1';
+    const localKey = engine === 'ollama' ? 'ollama' : `local-${engine}`;
+
+    switchLocalLlmBtn.disabled = true;
+    statusEl.style.color = '#8b949e';
+    statusEl.textContent = `로컬 LLM(${engine}: ${localUrl}) 연결 확인 중...`;
+
+    try {
+      const res = await window.tabmind.testEndpoint({ baseUrl: localUrl, apiKey: localKey });
+      if (res && res.ok) {
+        const detectedModel = Array.isArray(res.models) && res.models.length > 0 ? res.models[0] : tab.model;
+        tab.baseUrl = localUrl;
+        tab.model = detectedModel;
+        tab.apiKey = localKey;
+        renderSettings();
+        persist();
+
+        const msg = `SUCCESS: 로컬 LLM(${engine}) 연결 확인 완료!\nBase URL: ${localUrl}\nModel ID: ${detectedModel}`;
+        statusEl.style.color = '#3fb950';
+        statusEl.textContent = `로컬 전환 완료! (${localUrl} / ${detectedModel})`;
+        tab.messages.push({ role: 'console', content: `🖥 콘솔 화면 (로컬 LLM 전환)\n${msg}` });
+        renderMessages();
+        persist();
+      } else {
+        const errText = (res && res.error) || '연결 응답 없음';
+        statusEl.style.color = '#f85149';
+        statusEl.textContent = `로컬 LLM 미실행 (${localUrl}): ${errText}`;
+        tab.messages.push({
+          role: 'console',
+          content: `🖥 콘솔 화면 (로컬 LLM 확인)\nERROR: 로컬 LLM(${engine})이 아직 실행 중이 아닙니다 (${localUrl}).\n상세: ${errText}`,
+        });
+        renderMessages();
+        persist();
+      }
+    } catch (err) {
+      statusEl.style.color = '#f85149';
+      statusEl.textContent = `확인 오류: ${err}`;
+    } finally {
+      switchLocalLlmBtn.disabled = false;
+    }
+  });
+}

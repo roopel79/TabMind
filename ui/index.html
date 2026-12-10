@@ -78,6 +78,23 @@
         <div id="test-status" class="test-status"></div>
 
         <label>
+          <span>로컬 LLM 엔진</span>
+          <select id="cfg-local-engine">
+            <option value="strata" selected>Strata (기본 · 최적 옵션 자동)</option>
+            <option value="basalt">Basalt</option>
+            <option value="llama">llama.cpp (llama-server)</option>
+            <option value="ollama">Ollama</option>
+          </select>
+        </label>
+        <label>
+          <span>Harness Adapter (LoRA .gguf 경로 · 선택)</span>
+          <input id="cfg-lora-adapter" type="text" placeholder="예: E:\models\harness-adapter-lora.gguf" />
+        </label>
+        <button id="setup-local-llm-btn" type="button" class="secondary-btn">🖥 로컬 LLM 자동 구축 (사양 체크)</button>
+        <button id="switch-local-llm-btn" type="button" class="secondary-btn">🔄 로컬 LLM 확인 및 전환</button>
+        <div id="local-llm-status" class="test-status"></div>
+
+        <label>
           <span>API Key</span>
           <input id="cfg-apikey" type="password" placeholder="API Key 입력" />
         </label>
@@ -99,7 +116,7 @@
 
         <label class="checkbox-row">
           <input id="cfg-ralphloop" type="checkbox" />
-          <span>자율 반복 루프 (Ralph Loop — 최대 24스텝)</span>
+          <span>자율 반복 루프 (Ralph Loop — 최대 200스텝)</span>
         </label>
 
         <button id="clear-chat-btn" type="button" class="danger-btn">이 탭 대화 비우기</button>
