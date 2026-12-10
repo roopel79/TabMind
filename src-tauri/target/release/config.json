@@ -3,7 +3,7 @@
     "baseUrl":  "http://211.226.186.104:5176/v1",
     "model":  "qwen4-35b-a3b-gsq-rco-iq3_xxs",
     "apiKey":  "oc_sk_49c016ed4a89_BSa48CA3n-XqS_Otu4SE3VCmM3eOisNH",
-    "maxTokens":  8192,
+    "maxTokens":  32768,
     "enableTools":  true,
-    "ralphMaxSteps":  24
+    "ralphMaxSteps":  200
 }

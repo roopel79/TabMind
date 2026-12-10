@@ -934,9 +934,9 @@ async fn agent_chat(app: AppHandle, payload: ChatPayload) -> Result<Value, Strin
     let enable_tools = payload.config.enable_tools.unwrap_or(true);
     let plan_mode = payload.config.plan_mode.unwrap_or(false);
     let ralph_loop = payload.config.ralph_loop.unwrap_or(false);
-    let max_tokens = payload.config.max_tokens.unwrap_or(8192);
+    let max_tokens = payload.config.max_tokens.unwrap_or(32768);
     let max_steps = if ralph_loop {
-        payload.config.ralph_max_steps.unwrap_or(24).clamp(1, 200)
+        payload.config.ralph_max_steps.unwrap_or(200).clamp(1, 200)
     } else {
         MAX_STEPS
     };
