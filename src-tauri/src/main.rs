@@ -675,6 +675,9 @@ struct AgentConfig {
     plan_mode: Option<bool>,
     ralph_loop: Option<bool>,
     ralph_max_steps: Option<usize>,
+    temperature: Option<f64>,
+    repeat_penalty: Option<f64>,
+    korean_only_prompt: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -943,13 +946,26 @@ async fn read_stream(
     Ok((content, reasoning, tool_values))
 }
 
-fn build_body(model: &str, conversation: &[Value], max_tokens: u32, with_tools: bool) -> Value {
+fn build_body(
+    model: &str,
+    conversation: &[Value],
+    max_tokens: u32,
+    with_tools: bool,
+    temperature: Option<f64>,
+    repeat_penalty: Option<f64>,
+) -> Value {
     let mut body = json!({
         "model": model,
         "messages": conversation,
         "max_tokens": max_tokens,
         "stream": true,
     });
+    if let Some(t) = temperature {
+        body["temperature"] = json!(t);
+    }
+    if let Some(rp) = repeat_penalty {
+        body["repeat_penalty"] = json!(rp);
+    }
     if with_tools {
         body["tools"] = tools_schema();
     }
@@ -986,6 +1002,11 @@ async fn agent_chat(app: AppHandle, payload: ChatPayload) -> Result<Value, Strin
         system_parts.push(
             "[AUTONOMOUS LOOP] 자율 반복 모드입니다. 목표가 완전히 달성되고 검증될 때까지 스스로 다음 단계를 이어가며 끝까지 완수하세요.".to_string()
         );
+    }
+    if let Some(ko) = &payload.config.korean_only_prompt {
+        if !ko.trim().is_empty() {
+            system_parts.push(ko.trim().to_string());
+        }
     }
     if !system_parts.is_empty() {
         conversation.push(json!({ "role": "system", "content": system_parts.join("\n\n") }));
@@ -1040,7 +1061,14 @@ async fn agent_chat(app: AppHandle, payload: ChatPayload) -> Result<Value, Strin
             );
         }
 
-        let body = build_body(&payload.config.model, &conversation, max_tokens, enable_tools);
+        let body = build_body(
+            &payload.config.model,
+            &conversation,
+            max_tokens,
+            enable_tools,
+            payload.config.temperature,
+            payload.config.repeat_penalty,
+        );
         let res = post_chat(&client, &clean_url, api_key, &payload.tab_id, &body).await?;
         let (content, reasoning, tool_calls) = read_stream(Some(&app), &payload.tab_id, res).await?;
         content_so_far.push_str(&content);
@@ -1103,7 +1131,7 @@ async fn agent_chat(app: AppHandle, payload: ChatPayload) -> Result<Value, Strin
         "role": "user",
         "content": "최대 도구 호출 횟수에 도달했습니다. 지금까지 수행한 작업과 결과를 요약해 주세요."
     }));
-    let body = build_body(&payload.config.model, &conversation, max_tokens, false);
+    let body = build_body(&payload.config.model, &conversation, max_tokens, false, None, None);
     let res = post_chat(&client, &clean_url, api_key, &payload.tab_id, &body).await?;
     let (content, reasoning, _) = read_stream(Some(&app), &payload.tab_id, res).await?;
     Ok(json!({
@@ -1118,7 +1146,7 @@ async fn agent_chat(app: AppHandle, payload: ChatPayload) -> Result<Value, Strin
 async fn selftest(url: String, model: String, api_key: Option<String>, out: PathBuf) -> i32 {
     let client = http_client();
     let conversation = vec![json!({"role": "user", "content": "한 단어로만 답해: 안녕"})];
-    let body = build_body(&model, &conversation, 400, false);
+    let body = build_body(&model, &conversation, 400, false, None, None);
     let started = Instant::now();
 
     let result = async {
@@ -1166,7 +1194,7 @@ async fn agent_generate_title(payload: TitlePayload) -> Result<String, String> {
         }),
         json!({ "role": "user", "content": payload.prompt }),
     ];
-    let body = build_body(&payload.model, &conv, 64, false);
+    let body = build_body(&payload.model, &conv, 64, false, None, None);
     let res = post_chat(&client, &clean_url, payload.api_key.as_deref(), "title", &body).await?;
     let (content, _, _) = read_stream(None, "title", res).await?;
     let title = content

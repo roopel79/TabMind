@@ -5,5 +5,8 @@
     "apiKey": "oc_sk_7711729b1182_2KRYVAUiimRLpF4w2N4fuGFoxL8yaxmN",
     "maxTokens": 32768,
     "enableTools": true,
-    "ralphMaxSteps": 200
+    "ralphMaxSteps": 200,
+    "temperature": 0.65,
+    "repeatPenalty": 1.08,
+    "koreanOnlyPrompt": "Respond strictly in natural Korean only. Never output Chinese characters (Hanja). Think in English or Korean, never in Chinese."
 }

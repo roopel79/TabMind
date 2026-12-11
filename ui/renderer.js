@@ -303,6 +303,9 @@ async function submitChat() {
         planMode: !!tab.planMode,
         ralphLoop: !!tab.ralphLoop,
         ralphMaxSteps: Number(tab.ralphMaxSteps ?? defaultConfig.ralphMaxSteps) || 24,
+        temperature: tab.temperature ?? defaultConfig.temperature ?? 0.65,
+        repeatPenalty: tab.repeatPenalty ?? defaultConfig.repeatPenalty ?? 1.08,
+        koreanOnlyPrompt: tab.koreanOnlyPrompt ?? defaultConfig.koreanOnlyPrompt ?? 'Respond strictly in natural Korean only. Never output Chinese characters (Hanja). Think in English or Korean, never in Chinese.',
       },
       messages: historyForApi,
     });
